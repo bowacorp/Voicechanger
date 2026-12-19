@@ -1,0 +1,384 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Buat proyek
+        run: |
+          mkdir VoiceChanger && cd VoiceChanger
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.voicechanger"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.voicechanger"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Pengubah Suara"
+                  android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/voicechanger
+          cat > app/src/main/java/com/example/voicechanger/MainActivity.kt <<'EOF'
+          package com.example.voicechanger
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaPlayer
+          import android.media.MediaRecorder
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.RadioGroup
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import androidx.core.content.FileProvider
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.PI
+          import kotlin.math.sin
+
+          class MainActivity : AppCompatActivity() {
+
+              companion object {
+                  private const val SAMPLE_RATE = 16000
+              }
+
+              private lateinit var status: TextView
+              private lateinit var btnRecord: Button
+              private lateinit var btnPlay: Button
+              private lateinit var btnShare: Button
+              private lateinit var effectGroup: RadioGroup
+
+              private var recorder: AudioRecord? = null
+              private var recordThread: Thread? = null
+              @Volatile private var recording = false
+              private val pcm = ByteArrayOutputStream()
+
+              private var player: MediaPlayer? = null
+              private var outFile: File? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  status = findViewById(R.id.status)
+                  btnRecord = findViewById(R.id.btnRecord)
+                  btnPlay = findViewById(R.id.btnPlay)
+                  btnShare = findViewById(R.id.btnShare)
+                  effectGroup = findViewById(R.id.effectGroup)
+
+                  btnRecord.setOnClickListener {
+                      if (recording) stopRecording() else startRecording()
+                  }
+                  btnPlay.setOnClickListener { playResult() }
+                  btnShare.setOnClickListener { shareResult() }
+              }
+
+              private fun startRecording() {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                      return
+                  }
+
+                  val minBuf = AudioRecord.getMinBufferSize(
+                      SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                  )
+                  val rec = AudioRecord(
+                      MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
+                  )
+                  if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                      Toast.makeText(this, "Mikrofon tidak bisa dipakai", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+
+                  pcm.reset()
+                  recorder = rec
+                  recording = true
+                  rec.startRecording()
+                  recordThread = Thread {
+                      val buf = ByteArray(minBuf)
+                      while (recording) {
+                          val n = rec.read(buf, 0, buf.size)
+                          if (n > 0) pcm.write(buf, 0, n)
+                      }
+                  }.also { it.start() }
+
+                  btnRecord.text = "Stop rekam"
+                  btnPlay.isEnabled = false
+                  btnShare.isEnabled = false
+                  status.text = "Merekam..."
+              }
+
+              private fun stopRecording() {
+                  recording = false
+                  recordThread?.join()
+                  recorder?.apply { stop(); release() }
+                  recorder = null
+
+                  btnRecord.text = "Mulai rekam"
+                  val data = pcm.toByteArray()
+                  if (data.isEmpty()) {
+                      status.text = "Rekaman kosong"
+                      return
+                  }
+                  processAndSave(data)
+              }
+
+              private fun processAndSave(raw: ByteArray) {
+                  val samples = ShortArray(raw.size / 2)
+                  ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+
+                  // Efek pitch dilakukan dengan mengubah sample rate di header WAV,
+                  // efek robot dengan ring modulation.
+                  var outRate = SAMPLE_RATE
+                  when (effectGroup.checkedRadioButtonId) {
+                      R.id.fxHigh -> outRate = (SAMPLE_RATE * 1.4).toInt()
+                      R.id.fxLow -> outRate = (SAMPLE_RATE * 0.75).toInt()
+                      R.id.fxRobot -> {
+                          for (i in samples.indices) {
+                              val mod = sin(2.0 * PI * 50.0 * i / SAMPLE_RATE)
+                              samples[i] = (samples[i] * mod).toInt().toShort()
+                          }
+                      }
+                  }
+
+                  val file = File(cacheDir, "suara_${System.currentTimeMillis()}.wav")
+                  cacheDir.listFiles()?.filter { it.name.endsWith(".wav") }?.forEach { it.delete() }
+                  writeWav(file, samples, outRate)
+                  outFile = file
+
+                  btnPlay.isEnabled = true
+                  btnShare.isEnabled = true
+                  status.text = "Selesai. Putar atau kirim hasilnya."
+              }
+
+              private fun writeWav(file: File, samples: ShortArray, rate: Int) {
+                  val dataLen = samples.size * 2
+                  val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                      put("RIFF".toByteArray()); putInt(36 + dataLen)
+                      put("WAVE".toByteArray()); put("fmt ".toByteArray())
+                      putInt(16); putShort(1); putShort(1)
+                      putInt(rate); putInt(rate * 2); putShort(2); putShort(16)
+                      put("data".toByteArray()); putInt(dataLen)
+                  }
+                  val body = ByteBuffer.allocate(dataLen).order(ByteOrder.LITTLE_ENDIAN)
+                  body.asShortBuffer().put(samples)
+                  FileOutputStream(file).use {
+                      it.write(header.array())
+                      it.write(body.array())
+                  }
+              }
+
+              private fun playResult() {
+                  val f = outFile ?: return
+                  player?.release()
+                  player = MediaPlayer().apply {
+                      setDataSource(f.absolutePath)
+                      prepare()
+                      start()
+                  }
+              }
+
+              private fun shareResult() {
+                  val f = outFile ?: return
+                  val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+                  val intent = Intent(Intent.ACTION_SEND).apply {
+                      type = "audio/wav"
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  startActivity(Intent.createChooser(intent, "Kirim lewat"))
+              }
+
+              override fun onRequestPermissionsResult(
+                  requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+              ) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 1 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                      startRecording()
+                  }
+              }
+
+              override fun onDestroy() {
+                  recording = false
+                  player?.release()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="24dp">
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Pilih efek suara"
+                  android:textSize="18sp"
+                  android:textStyle="bold" />
+
+              <RadioGroup
+                  android:id="@+id/effectGroup"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp">
+
+                  <RadioButton android:id="@+id/fxNormal" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Normal" android:checked="true" />
+                  <RadioButton android:id="@+id/fxHigh" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Tinggi (chipmunk)" />
+                  <RadioButton android:id="@+id/fxLow" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Rendah (berat)" />
+                  <RadioButton android:id="@+id/fxRobot" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Robot" />
+              </RadioGroup>
+
+              <TextView
+                  android:id="@+id/status"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="Siap merekam" />
+
+              <Button
+                  android:id="@+id/btnRecord"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="Mulai rekam" />
+
+              <Button
+                  android:id="@+id/btnPlay"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:enabled="false"
+                  android:text="Putar hasil" />
+
+              <Button
+                  android:id="@+id/btnShare"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:enabled="false"
+                  android:text="Kirim ke WhatsApp / aplikasi lain" />
+          </LinearLayout>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="audio" path="." />
+          </paths>
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VoiceChanger"
+          include(":app")
+          EOF
+
+      - name: Build APK
+        working-directory: VoiceChanger
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceChanger-APK
+          path: VoiceChanger/app/build/outputs/apk/debug/app-debug.apk
+          
